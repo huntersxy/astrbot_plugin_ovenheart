@@ -4,6 +4,24 @@ import copy
 
 from astrbot.core.agent.message import TextPart
 
+try:  # AstrBot >= 4.30
+    from astrbot.core.astr_agent_runtime.tools.message_tools import (
+        SendMessageToUserTool,
+    )
+    from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+except ImportError:  # AstrBot < 4.30
+    from astrbot.core.cron.events import CronMessageEvent as AgentWakeupEvent
+    from astrbot.core.tools.message_tools import SendMessageToUserTool
+
+
+def is_cron_event(event) -> bool:
+    """Whether this event is a cron-triggered proactive agent turn."""
+    if not isinstance(event, AgentWakeupEvent):
+        return False
+    source = getattr(event, "source", None)
+    return source is None or source == "cron"
+
+
 TEXT_DELIVERY_RULE = (
     "\n[OvenHeart text delivery]\n"
     "本次是当前会话的互动回复。需要查询或处理媒体时可先使用相应工具，"
@@ -43,10 +61,7 @@ SEND_MESSAGE_PARAMETERS = {
 
 
 def bind_text_delivery(event, request):
-    from astrbot.core.cron.events import CronMessageEvent
-    from astrbot.core.tools.message_tools import SendMessageToUserTool
-
-    if isinstance(event, CronMessageEvent) or request.func_tool is None:
+    if is_cron_event(event) or request.func_tool is None:
         return
     tool = request.func_tool.get_tool("send_message_to_user")
     if not isinstance(tool, SendMessageToUserTool):
@@ -68,7 +83,7 @@ def bind_text_delivery(event, request):
         session = arguments.get("session") or source.unified_msg_origin
         current = session in {source.unified_msg_origin, source.get_session_id()}
         if (
-            not isinstance(source, CronMessageEvent)
+            not is_cron_event(source)
             and current
             and any(item["type"].lower() == "plain" for item in arguments["messages"])
         ):

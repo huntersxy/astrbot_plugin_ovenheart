@@ -12,11 +12,10 @@ from types import AsyncGeneratorType
 from astrbot.api import logger
 from astrbot.api.web import request
 from astrbot.core.agent.message import TextPart
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
 from . import prompts
 from .chat.native_context import native_time
+from .host_compat import permitted
 from .learning import build_guidance, build_guidance_parts, habit_text
 from .memory.emoji_panel import EmojiPanel
 from .memory.memory_panel import MemoryPanel
@@ -662,9 +661,8 @@ class PageAPI:
                 or (
                     plugin_set != ["*"] and "astrbot_plugin_ovenheart" not in plugin_set
                 )
-                or not await SessionServiceManager.is_session_enabled(umo)
-                or not await SessionPluginManager.is_plugin_enabled_for_session(
-                    umo, "astrbot_plugin_ovenheart"
+                or not await permitted(
+                    self.plugin.context, umo, "astrbot_plugin_ovenheart"
                 )
             ):
                 raise ModelPreviewError("当前来源会话或插件已停用，请恢复启用后重试。")

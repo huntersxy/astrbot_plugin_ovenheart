@@ -13,8 +13,8 @@ from uuid import uuid4
 from astrbot.api import logger
 from astrbot.api.platform import MessageType
 from astrbot.core.message.components import Plain, Reply
-from astrbot.core.star.session_llm_manager import SessionServiceManager
 
+from ..host_compat import native_runtime, should_process_llm
 from ..learning import (
     LearningFormatError,
     build_guidance,
@@ -515,19 +515,16 @@ class ParticipationController:
             "provider_settings", {}
         ).get(
             "enable", True
-        ) or not await SessionServiceManager.should_process_llm_request(event):
+        ) or not await should_process_llm(plugin.context, event):
             return None
         scope, persona, label = await plugin.resolve_scope(event)
         await plugin.store.call(
             "touch_scope", scope, event.unified_msg_origin, persona, label
         )
-        runner = plugin.context.get_config(event.unified_msg_origin).get(
-            "agent_runner", {}
+        runner_type = native_runtime(
+            plugin.context.get_config(event.unified_msg_origin)
         )
-        runner_type = (
-            runner.get("runner_type", "local") if isinstance(runner, dict) else runner
-        )
-        if runner_type != "local" and (
+        if runner_type not in ("local", "astrbot") and (
             direct or settings["participation_mode"] == "auto"
         ):
             if direct:

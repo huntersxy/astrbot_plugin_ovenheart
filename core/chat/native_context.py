@@ -21,6 +21,36 @@ async def conversation_metadata(manager, umo, cid, *, history_state=False):
             else None,
         )
 
+    try:
+        from astrbot.core.db.po import ConversationV3
+    except ImportError:  # AstrBot < 4.30
+        ConversationV3 = None
+
+    if ConversationV3 is not None:
+        from astrbot.core.db.conversation import main_conversation_filter
+        from astrbot.core.utils.datetime_utils import to_utc_timestamp
+        from sqlalchemy import select
+
+        async with database.get_db(consistent_read=True) as session:
+            conversation = (
+                await session.execute(
+                    select(ConversationV3).where(
+                        ConversationV3.conversation_id == cid,
+                        main_conversation_filter(),
+                    )
+                )
+            ).scalar_one_or_none()
+            if conversation is None:
+                return None
+            read = await database.conversation_store.read_result(
+                session, conversation, include_history=history_state
+            )
+        return SimpleNamespace(
+            persona_id=read.persona_id,
+            created_at=to_utc_timestamp(read.created_at) or 0,
+            has_history=bool(read.content) if history_state else None,
+        )
+
     from astrbot.core.db.po import ConversationV2
     from astrbot.core.utils.datetime_utils import to_utc_timestamp
     from sqlalchemy import func, select

@@ -29,6 +29,7 @@ class AuxiliaryUsage:
         self.on_record = None
         self.native_bound = 0
         self.native_unavailable = 0
+        self._native_tasks = set()
 
     async def resolve_provider_id(self, settings, key, umo):
         """Each task has one override; empty selections follow its native chat."""
@@ -126,21 +127,27 @@ class AuxiliaryUsage:
                 )
 
     def bind_native(self, event, run_context):
-        """Wrap only the host runner registered for this exact native event."""
+        """Attach accounting to this native reply without owning its transport."""
+        if self._bind_native_runner(event, run_context):
+            return
+        if self._bind_native_turn(event):
+            return
+        self.native_unavailable += 1
+
+    def _bind_native_runner(self, event, run_context):
+        """AstrBot < 4.30: wrap the provider held by the registered native runner."""
         try:
             from astrbot.core.pipeline.process_stage.follow_up import (
                 _ACTIVE_AGENT_RUNNERS,
             )
         except ImportError:
-            self.native_unavailable += 1
-            return
+            return False
 
         runner = _ACTIVE_AGENT_RUNNERS.get(event.unified_msg_origin)
         if runner is None or runner.run_context is not run_context:
-            self.native_unavailable += 1
-            return
+            return False
         if event.get_extra("ovenheart_usage_runner") is runner:
-            return
+            return True
         runner.provider = self.native_provider(runner.provider, trace=event.trace)
         runner.fallback_providers = [
             self.native_provider(provider, trace=event.trace)
@@ -148,6 +155,113 @@ class AuxiliaryUsage:
         ]
         event.set_extra("ovenheart_usage_runner", runner)
         self.native_bound += 1
+        return True
+
+    def _bind_native_turn(self, event):
+        """AstrBot >= 4.30: observe the runtime turn's request usage events."""
+        agent = getattr(self.context, "agent", None)
+        runtimes = getattr(agent, "_runtimes", None)
+        runtime = runtimes.get("astrbot") if isinstance(runtimes, dict) else None
+        active_turn = getattr(runtime, "active_turn", None)
+        turn = (
+            active_turn(event.unified_msg_origin) if callable(active_turn) else None
+        )
+        if turn is None:
+            return False
+        if event.get_extra("ovenheart_usage_turn") is turn:
+            return True
+        event.set_extra("ovenheart_usage_turn", turn)
+        task = asyncio.create_task(self._observe_turn(turn, event.trace))
+        self._native_tasks.add(task)
+        task.add_done_callback(self._native_tasks.discard)
+        self.native_bound += 1
+        return True
+
+    async def _observe_turn(self, turn, trace):
+        started = {}
+        try:
+            async for item in turn.events():
+                payload = item.payload
+                kind = getattr(payload, "type", "")
+                if kind == "request.started":
+                    started[payload.request_id] = {
+                        "provider_id": payload.provider_id or "",
+                        "model": payload.model,
+                        "streaming": payload.streaming,
+                    }
+                elif kind == "request.finished":
+                    info = started.pop(payload.request_id, {})
+                    self.record_native_usage(info, payload, trace)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Native usage observer stopped (%s)", type(exc).__name__
+            )
+
+    def record_native_usage(self, info, payload, trace):
+        status = getattr(payload.status, "value", payload.status)
+        status = {"completed": "success"}.get(status, status)
+        if status not in ("success", "error", "cancelled"):
+            status = "error"
+        usage = getattr(payload, "usage", None)
+        input_cached = int(getattr(usage, "cached_input_tokens", 0) or 0)
+        input_total = int(getattr(usage, "input_tokens", 0) or 0)
+        output = int(getattr(usage, "output_tokens", 0) or 0)
+        reported = int(
+            usage is not None
+            and any(
+                getattr(usage, name, None) is not None
+                for name in ("input_tokens", "output_tokens", "cached_input_tokens")
+            )
+        )
+        provider_id = info.get("provider_id", "")
+        model = info.get("model", "")
+        seconds = round(float(getattr(payload, "duration_ms", 0) or 0) / 1000, 3)
+        streaming = bool(info.get("streaming"))
+        if trace is not None:
+            trace.record(
+                "ovenheart_model_request",
+                stage="native_reply",
+                provider_id=provider_id,
+                model=model,
+                status=status,
+                seconds=seconds,
+                streaming=streaming,
+                first_chunk_measured=False,
+                system_chars=0,
+                prompt_chars=0,
+                history_chars=0,
+                tool_count=0,
+                tool_schema_chars=0,
+                input_cached=input_cached,
+                input_other=max(0, input_total - input_cached),
+                output=output,
+            )
+        self.pending.append(
+            {
+                "bucket": int(time.time() // 3600) * 3600,
+                "stage": "native_reply",
+                "provider": str(provider_id),
+                "model": str(model),
+                "calls": 1,
+                "successes": int(status == "success"),
+                "errors": int(status == "error"),
+                "cancelled": int(status == "cancelled"),
+                "reported": reported,
+                "input_cached": input_cached,
+                "input_other": max(0, input_total - input_cached),
+                "output": output,
+                "system_chars": 0,
+                "prompt_chars": 0,
+                "seconds": seconds,
+            }
+        )
+        if len(self.pending) > 512:
+            self.pending.pop(0)
+            self.dropped += 1
+        if self.on_record is not None:
+            self.on_record()
 
     def native_provider(self, provider, *, trace=None):
         wrapped = copy.copy(provider)

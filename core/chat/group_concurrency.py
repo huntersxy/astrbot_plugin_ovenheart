@@ -1130,7 +1130,10 @@ def _is_group_umo(umo: str) -> bool:
 
 
 def _is_proactive(event: Any) -> bool:
-    if event.__class__.__name__ == "CronMessageEvent":
+    if (
+        event.__class__.__name__ == "CronMessageEvent"
+        or _text(getattr(event, "source", None)) == "cron"
+    ):
         return True
     action = _text(_extra(event, "action_type")).lower()
     if action in {"cron", "proactive", "live"}:

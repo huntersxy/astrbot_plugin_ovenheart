@@ -30,8 +30,6 @@ from astrbot.core.platform.astrbot_message import MessageMember
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
 from astrbot.core.star.filter.regex import RegexFilter
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
 from .core import platform_capabilities, prompts
@@ -54,6 +52,12 @@ from .core.chat.reply_boundary import DSML_START, clean_reply
 from .core.chat.reply_payload import dumps as dump_reply_payload
 from .core.chat.reply_payload import message_view, payload_view, reply_messages
 from .core.chat.reply_rhythm import ReplyRhythm
+from .core.host_compat import (
+    native_runtime,
+    permitted,
+    resolve_persona,
+    should_process_llm,
+)
 from .core.integrations.jev import JevService
 from .core.integrations.jev import host_settings as read_host_settings
 from .core.integrations.native_pipeline import NativePipelineBridge
@@ -951,10 +955,7 @@ class PersonaPlugin(Star):
                         and umo not in settings["allowed_sessions"]
                     )
                     or (plugin_set != ["*"] and PLUGIN_NAME not in plugin_set)
-                    or not await SessionServiceManager.is_session_enabled(umo)
-                    or not await SessionPluginManager.is_plugin_enabled_for_session(
-                        umo, PLUGIN_NAME
-                    )
+                    or not await permitted(self.context, umo, PLUGIN_NAME)
                 ):
                     return
             if (
@@ -1034,11 +1035,7 @@ class PersonaPlugin(Star):
             )
             if not bypass and not matches.intersection(str(x) for x in whitelist):
                 return False
-        if not await SessionServiceManager.is_session_enabled(umo):
-            return False
-        return await SessionPluginManager.is_plugin_enabled_for_session(
-            umo, PLUGIN_NAME
-        )
+        return await permitted(self.context, umo, PLUGIN_NAME)
 
     async def resolve_scope(self, event, request=None) -> tuple[str, str, str]:
         """Resolve the same effective persona as AstrBot's native agent runner.
@@ -1058,15 +1055,11 @@ class PersonaPlugin(Star):
                 conversation = await conversation_metadata(
                     self.context.conversation_manager, umo, cid
                 )
-        (
-            persona,
-            _,
-            _,
-            _,
-        ) = await self.context.persona_manager.resolve_selected_persona(
-            umo=umo,
-            conversation_persona_id=conversation.persona_id if conversation else None,
-            platform_name=event.get_platform_name(),
+        persona = await resolve_persona(
+            self.context,
+            umo,
+            event.get_platform_name(),
+            conversation.persona_id if conversation else None,
         )
         persona = persona or "[%None]"
         scope = hashlib.sha256(
@@ -1527,20 +1520,23 @@ class PersonaPlugin(Star):
 
     async def collect_planner_request(self, event):
         """Preserve native media, model, tools and current history on direct turns."""
-        from astrbot.core.astr_main_agent import (
-            MainAgentBuildConfig,
-            collect_initial_request,
-        )
+        try:
+            from astrbot.core.astr_agent_runtime.main_agent import MainAgentBuildConfig
+            from astrbot.core.astr_agent_runtime.main_agent.request import (
+                collect_initial_request,
+            )
+        except ImportError:  # AstrBot < 4.30
+            from astrbot.core.astr_main_agent import (
+                MainAgentBuildConfig,
+                collect_initial_request,
+            )
 
         cfg = self.context.get_config(event.unified_msg_origin)
-        runner = cfg.get("agent_runner", {})
-        runner_type = (
-            runner.get("runner_type", "local") if isinstance(runner, dict) else runner
-        )
+        runner_type = native_runtime(cfg)
         if (
-            runner_type != "local"
+            runner_type not in ("local", "astrbot")
             or not cfg.get("provider_settings", {}).get("enable", True)
-            or not await SessionServiceManager.should_process_llm_request(event)
+            or not await should_process_llm(self.context, event)
         ):
             return None
         prefix = cfg.get("provider_settings", {}).get("wake_prefix", "")
@@ -4241,11 +4237,7 @@ class PersonaPlugin(Star):
                     raise ValueError(
                         "请先在允许的会话中发送一条新消息，以重新验证白名单权限。"
                     )
-            if not await SessionServiceManager.is_session_enabled(
-                selected["umo"]
-            ) or not await SessionPluginManager.is_plugin_enabled_for_session(
-                selected["umo"], PLUGIN_NAME
-            ):
+            if not await permitted(self.context, selected["umo"], PLUGIN_NAME):
                 raise ValueError("AstrBot 已停用当前会话或插件，请先恢复启用。")
             if not any(settings[f"learn_{kind}"] for kind in KINDS):
                 raise ValueError("没有启用任何学习类别，请先开启至少一个类别。")
@@ -4754,11 +4746,7 @@ class PersonaPlugin(Star):
                 )
             if source_event is not None and not await self.permitted(source_event):
                 raise ValueError("当前会话访问规则已改变，结果未保存，素材保留。")
-            if not await SessionServiceManager.is_session_enabled(
-                selected["umo"]
-            ) or not await SessionPluginManager.is_plugin_enabled_for_session(
-                selected["umo"], PLUGIN_NAME
-            ):
+            if not await permitted(self.context, selected["umo"], PLUGIN_NAME):
                 raise ValueError("当前会话或插件已停用，结果未保存，素材保留。")
             if self.prompts_revision != prompts_revision:
                 raise ValueError("提示词在学习期间已修改，旧结果未保存，素材保留。")
