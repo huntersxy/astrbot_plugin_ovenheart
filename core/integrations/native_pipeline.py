@@ -35,8 +35,9 @@ class NativePipelineBridge:
                             async for _ in source:
                                 pass
                     finally:
-                        if event.get_extra("ovenheart_native_task"):
-                            await source.aclose()
+                        # Close every suspended stage, matching AstrBot 4.30's
+                        # aclosing wrapper so stopped pipelines finish cleanup.
+                        await source.aclose()
                 else:
                     await source
                 if event.is_stopped() and (
